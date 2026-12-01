@@ -27,6 +27,8 @@ p.s{color:var(--mute);margin:0 0 12px;font-size:13px}
 table{width:100%;border-collapse:collapse;font-size:13px}
 td{padding:4px 2px;border-bottom:1px solid var(--line);vertical-align:top}
 td:last-child{text-align:right}
+button{font:inherit;padding:6px 10px;border:1px solid var(--accent);background:transparent;color:var(--accent);border-radius:6px;cursor:pointer}
+button:disabled{opacity:.5;cursor:wait}
 #msg{font-size:13px;margin-top:8px;color:var(--mute)}
 #msg.err{color:#c0392b}
 .note{font-size:12px;color:var(--mute);margin-top:14px}
@@ -45,6 +47,12 @@ td:last-child{text-align:right}
   <div id="res" hidden>
     <h2>Sites concernés</h2>
     <div id="sites"></div>
+    <div id="trace" hidden>
+      <h2>Tracé du convoi</h2>
+      <button id="btnTrace">Tracer les routes du PDF (OpenStreetMap)</button>
+      <label style="margin-left:8px"><input type="checkbox" id="chkTrace" checked> afficher</label>
+      <div id="tmsg" class="note"></div>
+    </div>
     <h2>Routes du Morbihan dans le PDF</h2>
     <table id="routes"></table>
     <p class="note">Le PDF décrit l'itinéraire par intersections, sans PR. La carte montre donc chaque route concernée sur toute sa longueur dans le référentiel. Une route présente sur plusieurs sites est signalée « à vérifier ».</p>
@@ -138,6 +146,47 @@ function render({rows,bySite}){
   if(all.length){const g=L.featureGroup(all);map.fitBounds(g.getBounds(),{padding:[30,30]})}
 }
 
+let lastRoutes=null, traceLayer=null;
+const OVP=['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter'];
+async function overpass(q){
+  let err;
+  for(const u of OVP){
+    try{
+      const r=await fetch(u,{method:'POST',body:'data='+encodeURIComponent(q)});
+      if(!r.ok)throw new Error('HTTP '+r.status);
+      return await r.json();
+    }catch(e){err=e}
+  }
+  throw err;
+}
+async function traceConvoi(){
+  const b=$('btnTrace'),m=$('tmsg');
+  if(!lastRoutes)return;
+  b.disabled=true;m.textContent='Interrogation d\'OpenStreetMap…';
+  const refs=Object.keys(lastRoutes).map(k=>k[0]+' '+k.slice(1)); // D764 -> "D 764"
+  const q='[out:json][timeout:90];area["boundary"="administrative"]["admin_level"="6"]["ref:INSEE"="56"]->.d;'
+    +'way(area.d)["highway"]["highway"!~"track|path|service|footway|cycleway|pedestrian"]'
+    +'["ref"~"(^|;)('+refs.join('|')+')(;|$)"];out geom;';
+  try{
+    const j=await overpass(q);
+    if(traceLayer)map.removeLayer(traceLayer);
+    const lines=[];let n=0;
+    j.elements.forEach(w=>{
+      if(!w.geometry)return;n++;
+      const l=L.polyline(w.geometry.map(p=>[p.lat,p.lon]),{color:'#101820',weight:3,opacity:1});
+      l.bindPopup('<b>'+(w.tags.ref||'')+'</b>'+(w.tags.name?'<br>'+w.tags.name:''));
+      lines.push(l);
+    });
+    traceLayer=L.featureGroup(lines);
+    if($('chkTrace').checked)traceLayer.addTo(map);
+    if(n){map.fitBounds(traceLayer.getBounds(),{padding:[30,30]});m.textContent=n+' tronçons OSM tracés (routes entières, pas seulement les parties empruntées).'}
+    else m.textContent='Aucune route trouvée dans OpenStreetMap pour ces références.';
+  }catch(e){m.textContent='OpenStreetMap indisponible : '+e.message+'. Réessayez dans un instant.'}
+  b.disabled=false;
+}
+$('btnTrace').onclick=traceConvoi;
+$('chkTrace').onchange=e=>{if(!traceLayer)return;e.target.checked?traceLayer.addTo(map):map.removeLayer(traceLayer)};
+
 async function handle(file){
   if(!ref){setMsg('Référentiel non chargé.',true);return}
   try{
@@ -147,6 +196,8 @@ async function handle(file){
     if(!n){setMsg('Aucune route du 56 détectée : ce PDF ne ressemble pas à une demande d\'avis du Morbihan.',true);return}
     setMsg(file.name+' : '+n+' routes du 56 détectées.');
     render(analyse(routes));
+    lastRoutes=routes;if(traceLayer){map.removeLayer(traceLayer);traceLayer=null}
+    $('tmsg').textContent='';$('trace').hidden=false;
   }catch(e){setMsg('Lecture impossible : '+e.message,true)}
 }
 
