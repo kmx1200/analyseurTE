@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Convoi exceptionnel – sites concernés</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+:root{--bg:#f3f4f1;--panel:#fff;--ink:#1d2327;--mute:#5d676d;--line:#d5d9d6;--accent:#0b5f7a;--ok:#1d7a46;--warn:#b86b00;--no:#8a8f93}
+@media (prefers-color-scheme:dark){:root{--bg:#161a1c;--panel:#20262a;--ink:#e8ecee;--mute:#9aa5ab;--line:#374046;--accent:#5bc0de;--ok:#5fd08c;--warn:#f0b24a;--no:#8f999f}}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--ink);display:grid;grid-template-columns:380px 1fr}
+aside{background:var(--panel);border-right:1px solid var(--line);overflow:auto;padding:16px}
+#map{height:100%;min-height:300px}
+h1{font-size:18px;margin:0 0 4px}
+h2{font-size:15px;margin:18px 0 6px}
+p.s{color:var(--mute);margin:0 0 12px;font-size:13px}
+.drop{border:2px dashed var(--accent);border-radius:8px;padding:16px;text-align:center;cursor:pointer}
+.drop.over{background:color-mix(in srgb,var(--accent) 12%,transparent)}
+.drop:focus-visible{outline:3px solid var(--accent)}
+.site{display:flex;gap:8px;align-items:flex-start;padding:8px 0;border-bottom:1px solid var(--line)}
+.sw{width:14px;height:14px;border-radius:3px;margin-top:3px;flex:none}
+.site label{cursor:pointer;flex:1}
+.tag{font-size:12px;border-radius:10px;padding:1px 8px;border:1px solid currentColor;white-space:nowrap}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.no{color:var(--no)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+td{padding:4px 2px;border-bottom:1px solid var(--line);vertical-align:top}
+td:last-child{text-align:right}
+#msg{font-size:13px;margin-top:8px;color:var(--mute)}
+#msg.err{color:#c0392b}
+.note{font-size:12px;color:var(--mute);margin-top:14px}
+@media(max-width:800px){body{grid-template-columns:1fr;grid-template-rows:auto 55vh;height:auto}aside{border-right:0;border-bottom:1px solid var(--line)}}
+</style>
+</head>
+<body>
+<aside>
+  <h1>Convoi exceptionnel : sites concernés</h1>
+  <p class="s">Importez la lettre de consultation (PDF) : l'appli lit les routes du 56 et les croise avec le référentiel.</p>
+  <div class="drop" id="drop" tabindex="0" role="button" aria-label="Choisir un PDF">
+    Déposer le PDF ici ou cliquer pour le choisir
+    <input type="file" id="pdf" accept="application/pdf" hidden>
+  </div>
+  <div id="msg">Chargement du référentiel…</div>
+  <div id="res" hidden>
+    <h2>Sites concernés</h2>
+    <div id="sites"></div>
+    <h2>Routes du Morbihan dans le PDF</h2>
+    <table id="routes"></table>
+    <p class="note">Le PDF décrit l'itinéraire par intersections, sans PR. La carte montre donc chaque route concernée sur toute sa longueur dans le référentiel. Une route présente sur plusieurs sites est signalée « à vérifier ».</p>
+  </div>
+</aside>
+<div id="map"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script>
+const COLORS=['#d1495b','#0b7a75','#edae49','#6a4c93','#2e86ab','#7a9e3b'];
+const $=id=>document.getElementById(id);
+const map=L.map('map').setView([47.8,-2.8],9);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap'}).addTo(map);
+let ref=null, layers={}, base=null, siteColor={};
+
+// "56 D0764", "56 DB0198 G", "56 D0020" -> "D764", "D198", "D20"
+function normAxe(a){const m=/^\s*56\s+(D|DB|N)\s*0*(\d+)([A-Z]*)/.exec(a);return m?'D'+m[2]+(m[3]||''):null}
+function normRoute(l,n,s){return (l==='DB'?'D':l)+String(+n)+(s||'')}
+
+function setMsg(t,err){const m=$('msg');m.textContent=t;m.className=err?'err':''}
+
+async function loadRef(file){
+  try{
+    ref=file?JSON.parse(await file.text()):await (await fetch('lineaire.json')).json();
+    const names=[...new Set(ref.features.map(f=>f.properties.site))].sort();
+    names.forEach((n,i)=>siteColor[n]=COLORS[i%COLORS.length]);
+    base=L.geoJSON(ref,{style:{color:'#8a8f93',weight:2,opacity:.35},interactive:false}).addTo(map);
+    map.fitBounds(base.getBounds());
+    setMsg('Référentiel chargé : '+ref.features.length+' tronçons, '+names.length+' sites.');
+  }catch(e){
+    setMsg('lineaire.json introuvable à côté de la page. Choisissez-le manuellement.',true);
+    const i=document.createElement('input');i.type='file';i.accept='.json,.geojson';
+    i.onchange=()=>i.files[0]&&loadRef(i.files[0]);$('msg').after(i);
+  }
+}
+
+async function readPdf(file){
+  pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+  const pdf=await pdfjsLib.getDocument({data:await file.arrayBuffer()}).promise;
+  let txt='';
+  for(let p=1;p<=pdf.numPages;p++){
+    const c=await (await pdf.getPage(p)).getTextContent();
+    txt+=c.items.map(i=>i.str+(i.hasEOL?'\n':' ')).join('')+'\n';
+  }
+  return txt;
+}
+
+function extractRoutes(txt){
+  const a=txt.search(/4\.\s*DESCRIPTION DU TRAJET/i), b=txt.search(/5\.\s*DESCRIPTION DE LA CONFIGURATION/i);
+  const sec=(a>=0&&b>a)?txt.slice(a,b):txt;
+  const re=/(?:^|\s)56\s+(D|N)\s?(\d{1,4})([A-Z]{0,2})\s+-\s/g, out={};
+  let m;
+  while((m=re.exec(sec))){const k=normRoute(m[1],m[2],m[3]);out[k]=(out[k]||0)+1}
+  return out;
+}
+
+function analyse(routes){
+  const idx={};
+  ref.features.forEach(f=>{const k=normAxe(f.properties.axe);if(k)(idx[k]=idx[k]||[]).push(f)});
+  const rows=[], bySite={};
+  Object.keys(routes).sort((x,y)=>x.localeCompare(y,'fr',{numeric:true})).forEach(r=>{
+    const fs=idx[r]||[], sites=[...new Set(fs.map(f=>f.properties.site))];
+    const st=!sites.length?'no':sites.length>1?'warn':'ok';
+    rows.push({r,sites,st,fs});
+    sites.forEach(s=>(bySite[s]=bySite[s]||[]).push(r+(sites.length>1?'*':'')));
+  });
+  return {rows,bySite};
+}
+
+function render({rows,bySite}){
+  $('res').hidden=false;
+  Object.values(layers).forEach(l=>map.removeLayer(l));layers={};
+  const sd=$('sites');sd.innerHTML='';
+  const names=Object.keys(bySite);
+  if(!names.length)sd.textContent='Aucun site concerné dans le référentiel.';
+  names.forEach(n=>{
+    const feats=rows.flatMap(x=>x.sites.includes(n)?x.fs.filter(f=>f.properties.site===n):[]);
+    layers[n]=L.geoJSON({type:'FeatureCollection',features:feats},{
+      style:{color:siteColor[n],weight:5,opacity:.95},
+      onEachFeature:(f,l)=>l.bindPopup(`<b>${f.properties.axe}</b><br>${f.properties.site}<br>PR ${f.properties.deb} → ${f.properties.fin}`)
+    }).addTo(map);
+    const d=document.createElement('div');d.className='site';
+    d.innerHTML=`<span class="sw" style="background:${siteColor[n]}"></span><label><input type="checkbox" checked> <b>${n}</b><br><span style="color:var(--mute);font-size:13px">${bySite[n].join(', ')}</span></label>`;
+    d.querySelector('input').onchange=e=>e.target.checked?layers[n].addTo(map):map.removeLayer(layers[n]);
+    sd.append(d);
+  });
+  const lab={ok:'1 site',warn:'à vérifier',no:'hors référentiel'};
+  $('routes').innerHTML=rows.map(x=>`<tr><td><b>${x.r}</b></td><td>${x.sites.join(' / ')||'–'}</td><td><span class="tag ${x.st}">${lab[x.st]}</span></td></tr>`).join('');
+  const all=Object.values(layers);
+  if(all.length){const g=L.featureGroup(all);map.fitBounds(g.getBounds(),{padding:[30,30]})}
+}
+
+async function handle(file){
+  if(!ref){setMsg('Référentiel non chargé.',true);return}
+  try{
+    setMsg('Lecture du PDF…');
+    const routes=extractRoutes(await readPdf(file));
+    const n=Object.keys(routes).length;
+    if(!n){setMsg('Aucune route du 56 détectée : ce PDF ne ressemble pas à une demande d\'avis du Morbihan.',true);return}
+    setMsg(file.name+' : '+n+' routes du 56 détectées.');
+    render(analyse(routes));
+  }catch(e){setMsg('Lecture impossible : '+e.message,true)}
+}
+
+const drop=$('drop'),inp=$('pdf');
+drop.onclick=()=>inp.click();
+drop.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();inp.click()}};
+inp.onchange=()=>inp.files[0]&&handle(inp.files[0]);
+['dragover','dragenter'].forEach(t=>drop.addEventListener(t,e=>{e.preventDefault();drop.classList.add('over')}));
+['dragleave','drop'].forEach(t=>drop.addEventListener(t,e=>{e.preventDefault();drop.classList.remove('over')}));
+drop.addEventListener('drop',e=>e.dataTransfer.files[0]&&handle(e.dataTransfer.files[0]));
+loadRef();
+</script>
+</body>
+</html>
