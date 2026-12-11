@@ -280,13 +280,14 @@ function solveRun(G,refs){
   let j=dp[L].indexOf(Math.min(...dp[L]));
   idx[L]=j;
   for(let k=L-1;k>=0;k--){j=back[k][j];idx[k]=j}
-  const parts=[],junctions=[];
+  const parts=[],junctions=[],broken=[];
   for(let k=0;k<L;k++){
     const en=C[k][idx[k]].b,ex=C[k+1][idx[k+1]].a;
     const {prev}=dijkstra(G.adj,en,legs[k],new Set([ex]));
     const p=pathTo(prev,en,ex);
     const coords=p?p.map(n=>G.pos.get(n)):[G.pos.get(en),G.pos.get(ex)];
-    parts.push({type:p?'road':'gap',ref:legs[k],coords});
+    if(p)parts.push({type:'road',ref:legs[k],coords});
+    else{broken.push(legs[k]);parts.push({type:'gap',ref:legs[k]+' (route OSM discontinue)',coords,d:hav(coords[0],coords[1])})}
     if(k<L-1){
       const a=C[k+1][idx[k+1]].a,b=C[k+1][idx[k+1]].b;
       junctions.push({pos:G.pos.get(a),from:legs[k],to:legs[k+1]});
@@ -296,7 +297,7 @@ function solveRun(G,refs){
       }
     }
   }
-  return {legs,skipped,parts,junctions};
+  return {legs,skipped,broken,parts,junctions};
 }
 function bearing(a,b){
   const y=Math.sin((b[1]-a[1])*RAD)*Math.cos(b[0]*RAD);
@@ -397,6 +398,7 @@ async function traceItineraire(){
     for(let n=0;n<multi.length;n++){
       const sol=solveRun(G,multi[n]);
       if(!sol){notes.push('Parcours '+(n+1)+' : routes introuvables dans OpenStreetMap.');continue}
+      if(sol.broken.length)notes.push('Parcours '+(n+1)+' : '+[...new Set(sol.broken)].join(', ')+' discontinue(s) dans OpenStreetMap, reconstituée(s) par calcul d\'itinéraire (pointillés).');
       if(sol.skipped.length)notes.push('Parcours '+(n+1)+' : '+sol.skipped.join(', ')+' non trouvée(s) dans OpenStreetMap (comblées par le calcul d\'itinéraire).');
       const st=RUN_STYLE[n%RUN_STYLE.length], grp=L.featureGroup(), full=[];
       for(const p of sol.parts){
