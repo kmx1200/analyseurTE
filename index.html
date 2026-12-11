@@ -125,6 +125,9 @@ function renderRdLabels(){
     });
   });
 }
+// Épaisseur des secteurs selon le zoom : fins en vue d'ensemble, plus larges de près
+function secW(){const z=map.getZoom();return z<=9?3:z<=10?4:z<=11?5:z<=13?7:9}
+map.on('zoomend',()=>Object.values(sectors).forEach(l=>l.setStyle({weight:secW()})));
 map.on('moveend',renderRdLabels);
 
 function drawLegend(){
@@ -153,7 +156,7 @@ async function loadRef(file){
     const names=[...new Set(ref.features.map(f=>f.properties.site))].sort();
     names.forEach(n=>{
       sectors[n]=L.geoJSON({type:'FeatureCollection',features:ref.features.filter(f=>f.properties.site===n)},{
-        pane:'rdPane',style:{color:siteColor(n),weight:12,opacity:.85,lineCap:'butt'},
+        pane:'rdPane',style:{color:siteColor(n),weight:secW(),opacity:.85,lineCap:'butt'},
         onEachFeature:(f,l)=>l.bindPopup('<b>'+esc(shortRoute(f.properties.axe||''))+'</b><br>'+esc(n)+'<br>PR '+esc(f.properties.deb)+' → '+esc(f.properties.fin))
       }).addTo(map);
     });
@@ -449,8 +452,8 @@ async function traceItineraire(){
           try{c=await osrmBridge(p.coords[0],p.coords[1]);nBridge++}catch(e){nFail++}
         }
         const dash=p.type==='road'?null:'7 7';
-        L.polyline(c,{pane:'itiPane',color:'#fff',weight:8,opacity:1,dashArray:dash,interactive:false}).addTo(grp);
-        L.polyline(c,{pane:'itiPane',color:st.color,weight:4,opacity:1,dashArray:dash}).bindPopup('<b>'+esc(p.ref)+'</b>').addTo(grp);
+        L.polyline(c,{pane:'itiPane',color:'#fff',weight:5,opacity:1,dashArray:dash,interactive:false}).addTo(grp);
+        L.polyline(c,{pane:'itiPane',color:st.color,weight:3,opacity:1,dashArray:dash}).bindPopup('<b>'+esc(p.ref)+'</b>').addTo(grp);
         c.forEach(x=>full.push(x));
       }
       arrowPoints(full,2500).forEach(a=>L.marker(a.pos,{pane:'itiPane',interactive:false,icon:L.divIcon({className:'',iconSize:[16,16],iconAnchor:[8,8],html:'<div class="arw" style="transform:rotate('+(a.brg-90)+'deg)">▶</div>'})}).addTo(grp));
