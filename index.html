@@ -40,8 +40,8 @@ button{font:inherit;cursor:pointer}
 #ov{position:fixed;inset:0;z-index:1500;display:none;align-items:center;justify-content:center;background:#0b5f7acc;color:#fff;font-size:26px;font-weight:700;border:6px dashed #fff;pointer-events:none}
 body.drag #ov{display:flex}
 .rdl span{position:absolute;left:0;top:0;transform:translate(-50%,-50%);padding:0 6px;font:700 11px/16px system-ui,sans-serif;white-space:nowrap;color:#fff;background:var(--c,#868e96);border:1.5px solid #fff;border-radius:9px;box-shadow:0 1px 3px #0005;text-shadow:0 0 2px #0006}
-.arw{width:24px;height:24px;filter:drop-shadow(0 0 1.5px #fff) drop-shadow(0 0 1.5px #fff)}
-.arw svg{display:block;width:24px;height:24px;overflow:visible}
+.arw{width:20px;height:20px;filter:drop-shadow(0 0 1.5px #fff) drop-shadow(0 0 1.5px #fff)}
+.arw svg{display:block;width:20px;height:20px;overflow:visible}
 .ar{display:inline-block;width:18px;height:18px;margin-left:6px;vertical-align:middle}
 #install{display:none;min-width:62px;border:0;border-radius:10px;background:var(--accent);color:#fff;box-shadow:0 1px 6px #0004;font-weight:700;padding:0 12px}
 #install.on{display:block}
@@ -536,13 +536,14 @@ async function fetchOSM(dep,refs){
   return ways;
 }
 // IGN d'abord ; OpenStreetMap seulement pour les routes que l'IGN n'a pas renvoyées
+const netErr=[];   // erreurs réseau IGN/OSM, affichées si le tracé échoue
 async function fetchDept(dep,refs){
   let ways=[],src=[];
-  try{ways=await fetchIGN(dep,refs);if(ways.length)src.push('IGN')}catch(e){ways=[]}
+  try{ways=await fetchIGN(dep,refs);if(ways.length)src.push('IGN');else netErr.push('IGN : aucun tronçon renvoyé')}catch(e){ways=[];netErr.push('IGN : '+e.message)}
   const have=new Set(ways.map(w=>w.refs[0]));
   const missing=refs.filter(r=>!have.has(dep+'|'+r));
   if(missing.length){
-    try{const o=await fetchOSM(dep,missing);if(o.length){ways=ways.concat(o);src.push('OSM')}}catch(e){}
+    try{const o=await fetchOSM(dep,missing);if(o.length){ways=ways.concat(o);src.push('OSM')}else netErr.push('OSM : aucune route renvoyée')}catch(e){netErr.push('OSM/Overpass : '+e.message)}
   }
   return {ways,src};
 }
@@ -592,7 +593,7 @@ setMsg=function(t,kind,retry){tLast=[t,kind,retry];_setMsg(t+(tStart&&kind!=='er
 const DEP='56';   // calcul limité au Morbihan
 async function traceItineraire(){
   if(!lastEntries)return;
-  tStart=Date.now();clearInterval(tTimer);tTimer=setInterval(()=>{if(tStart&&tLast)setMsg(tLast[0],tLast[1],tLast[2])},1000);
+  netErr.length=0;tStart=Date.now();clearInterval(tTimer);tTimer=setInterval(()=>{if(tStart&&tLast)setMsg(tLast[0],tLast[1],tLast[2])},1000);
   const leg=$('legIti');if(leg)leg.innerHTML='';
   try{
     const runs=buildRuns(lastEntries,DEP),multi=runs.filter(r=>r.legs.length>=2),single=runs.filter(r=>r.legs.length<2).map(r=>r.legs);
@@ -608,7 +609,7 @@ async function traceItineraire(){
       catch(e){if(deps[i]===DEP)throw e}
     }
     const r={ways,src:[...srcAll]};
-    if(!ways.some(w=>w.refs[0].startsWith(DEP+'|')))throw new Error('aucune route du Morbihan renvoyée par l\'IGN ni par OpenStreetMap');
+    if(!ways.some(w=>w.refs[0].startsWith(DEP+'|')))throw new Error('aucune route du Morbihan renvoyée par l\'IGN ni par OpenStreetMap ['+[...new Set(netErr)].join(' ; ')+'] — origine : '+location.origin);
     // Cadre du tracé : emprise des routes du Morbihan + marge (le tracé déborde un peu sur les départements voisins)
     const box=[90,180,-90,-180];
     ways.forEach(w=>{if(w.refs[0].startsWith(DEP+'|'))w.coords.forEach(c=>{if(c[0]<box[0])box[0]=c[0];if(c[1]<box[1])box[1]=c[1];if(c[0]>box[2])box[2]=c[0];if(c[1]>box[3])box[3]=c[1]})});
@@ -651,7 +652,7 @@ async function traceItineraire(){
         L.polyline(p.coords,{pane:'itiPane',color:st.color,weight:3,opacity:1,dashArray:dash}).bindPopup('<b>'+esc(lab(p.ref))+'</b>').addTo(grp);
         p.coords.forEach(x=>full.push(x));
       });
-      arrowPoints(full,1500).forEach(a=>L.marker(a.pos,{pane:'itiPane',interactive:false,icon:L.divIcon({className:'',iconSize:[24,24],iconAnchor:[12,12],html:'<div class="arw" style="transform:rotate('+(a.brg-90)+'deg)">'+arrowSvg(st.arrow)+'</div>'})}).addTo(grp));
+      arrowPoints(full,2500).forEach(a=>L.marker(a.pos,{pane:'itiPane',interactive:false,icon:L.divIcon({className:'',iconSize:[20,20],iconAnchor:[10,10],html:'<div class="arw" style="transform:rotate('+(a.brg-90)+'deg)">'+arrowSvg(st.arrow)+'</div>'})}).addTo(grp));
       g.junctions.forEach(x=>L.circleMarker(x.pos,{pane:'itiPane',radius:5,color:st.color,weight:3,fillColor:'#fff',fillOpacity:1}).bindPopup(esc(lab(x.from))+' → '+esc(lab(x.to))).addTo(grp));
       grp.addTo(itiGroup);
       const name='Parcours '+(n+1)+(groups.length===2?(n===0?' (aller)':' (retour)'):'');
