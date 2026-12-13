@@ -133,15 +133,16 @@ map.on('moveend',renderRdLabels);
 function drawLegend(){
   const el=$('leg');el.hidden=false;
   const names=Object.keys(sectors);
-  let h='<h2>Secteurs</h2>';
+  let h='<h2>Secteurs</h2><div class="lg"><span class="sw" style="background:linear-gradient(90deg,#e03131,#f5c400,#2f9e44,#1c7ed6)"></span><label><input type="checkbox" id="secAll" checked> <b>Tous les secteurs</b></label></div>';
   names.forEach((n,i)=>{h+='<div class="lg"><span class="sw" style="background:'+siteColor(n)+'"></span><label><input type="checkbox" data-s="'+i+'" checked> <b>'+esc(n)+'</b></label></div>'});
   h+='<div id="legIti"></div>';
   el.innerHTML=h;
-  el.querySelectorAll('input[data-s]').forEach(i=>i.onchange=()=>{
-    const n=names[+i.dataset.s];
-    if(i.checked){hidden.delete(n);sectors[n].addTo(map)}else{hidden.add(n);map.removeLayer(sectors[n])}
-    renderRdLabels();
-  });
+  const all=$('secAll'),boxes=[...el.querySelectorAll('input[data-s]')];
+  // case « Tous » : cochée si tous les secteurs sont affichés, partielle si certains seulement
+  const sync=()=>{const n=boxes.filter(b=>b.checked).length;all.checked=n===boxes.length;all.indeterminate=n>0&&n<boxes.length};
+  const show=(n,on)=>{if(on){hidden.delete(n);sectors[n].addTo(map)}else{hidden.add(n);map.removeLayer(sectors[n])}};
+  boxes.forEach(i=>i.onchange=()=>{show(names[+i.dataset.s],i.checked);sync();renderRdLabels()});
+  all.onchange=()=>{boxes.forEach(b=>{b.checked=all.checked;show(names[+b.dataset.s],all.checked)});sync();renderRdLabels()};
 }
 
 async function loadRef(file){
