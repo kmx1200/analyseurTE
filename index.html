@@ -225,9 +225,20 @@ function buildLegs(entries){
   });
   return legs;
 }
+// Routes numérotées distinctes qui suivent (step=1) ou précèdent (step=-1) la position `from`, au plus `max`
+function collectLegs(entries,from,step,max){
+  const out=[];
+  for(let k=from;k>=0&&k<entries.length&&out.length<max;k+=step){
+    const x=entries[k];
+    if(!x.ref)continue;
+    const id=x.dep+'|'+x.ref;
+    if(out[out.length-1]!==id)out.push(id);
+  }
+  return out;
+}
 // Suites de routes d'un département, dans l'ordre du tableau (une suite s'arrête quand l'itinéraire en sort).
-// before / after : première route numérotée hors département avant et après la suite (sert de repère à l'entrée et à la sortie)
-function buildRuns(entries,dep){
+// pre / post : quelques routes avant et après, hors département, pour que le tracé continue au-delà de la limite
+function buildRuns(entries,dep,nPre,nPost){
   const runs=[];let cur=null;
   entries.forEach((e,i)=>{
     if(e.dep===dep){
@@ -236,9 +247,26 @@ function buildRuns(entries,dep){
       if(e.ref&&(!cur.legs.length||cur.legs[cur.legs.length-1]!==dep+'|'+e.ref))cur.legs.push(dep+'|'+e.ref);
     }else cur=null;
   });
-  const near=(from,step)=>{for(let k=from;k>=0&&k<entries.length;k+=step){const x=entries[k];if(x.dep!==dep&&x.ref)return x.dep+'|'+x.ref;if(x.dep===dep)return null}return null};
-  runs.forEach(r=>{r.before=near(r.s-1,-1);r.after=near(r.e+1,1)});
+  runs.forEach(r=>{
+    r.pre=collectLegs(entries,r.s-1,-1,nPre===undefined?3:nPre).reverse();
+    r.post=collectLegs(entries,r.e+1,1,nPost===undefined?8:nPost);
+    r.chain=r.pre.concat(r.legs,r.post);
+  });
   return runs;
+}
+// Découpe une ligne : on ne garde que les points dans le cadre (plus le premier point hors cadre de chaque côté)
+function clipLine(coords,b){
+  const ins=coords.map(c=>c[0]>=b[0]&&c[0]<=b[2]&&c[1]>=b[1]&&c[1]<=b[3]);
+  const out=[];let cur=[],lastIn=true;
+  const flush=()=>{if(cur.length>1)out.push(cur);cur=[]};
+  coords.forEach((c,i)=>{
+    const keep=ins[i]||(i>0&&ins[i-1])||(i<coords.length-1&&ins[i+1]);
+    if(!keep){flush();return}
+    if(!ins[i]&&cur.length&&!lastIn)flush();   // deux points hors cadre de suite : on coupe
+    cur.push(c);lastIn=ins[i];
+  });
+  flush();
+  return out;
 }
 // ==PARSE-END==
 
@@ -554,11 +582,9 @@ async function traceItineraire(){
   try{
     const runs=buildRuns(lastEntries,DEP),multi=runs.filter(r=>r.legs.length>=2),single=runs.filter(r=>r.legs.length<2).map(r=>r.legs);
     if(!multi.length){setMsg('Aucune suite de routes du Morbihan exploitable dans le PDF.','err');return}
-    // Routes à charger : celles du 56, plus la route voisine avant/après chaque suite (repère d'entrée et de sortie)
+    // Routes à charger : celles du 56 et les quelques routes avant/après dans les départements voisins
     const need={};
-    const addNeed=id=>{if(!id)return;const [d,rf]=id.split('|');(need[d]=need[d]||new Set()).add(rf)};
-    runs.forEach(r=>{r.legs.forEach(addNeed)});
-    multi.forEach(r=>{addNeed(r.before);addNeed(r.after)});
+    multi.forEach(r=>r.chain.forEach(id=>{const [d,rf]=id.split('|');(need[d]=need[d]||new Set()).add(rf)}));
     const ways=[],srcAll=new Set();
     const deps=Object.keys(need);
     for(let i=0;i<deps.length;i++){
@@ -567,18 +593,23 @@ async function traceItineraire(){
       catch(e){if(deps[i]===DEP)throw e}
     }
     const r={ways,src:[...srcAll]};
-    if(!r.ways.length)throw new Error('aucune route renvoyée par l\'IGN ni par OpenStreetMap');
+    if(!ways.some(w=>w.refs[0].startsWith(DEP+'|')))throw new Error('aucune route du Morbihan renvoyée par l\'IGN ni par OpenStreetMap');
+    // Cadre du tracé : emprise des routes du Morbihan + marge (le tracé déborde un peu sur les départements voisins)
+    const box=[90,180,-90,-180];
+    ways.forEach(w=>{if(w.refs[0].startsWith(DEP+'|'))w.coords.forEach(c=>{if(c[0]<box[0])box[0]=c[0];if(c[1]<box[1])box[1]=c[1];if(c[0]>box[2])box[2]=c[0];if(c[1]>box[3])box[3]=c[1]})});
+    const BOX=[box[0]-.04,box[1]-.05,box[2]+.04,box[3]+.05];
+    const inBox=c=>c[0]>=BOX[0]&&c[0]<=BOX[2]&&c[1]>=BOX[1]&&c[1]<=BOX[3];
     setMsg('Calcul de l\'itinéraire…');
     await wait(30);
     const G=buildGraph(r.ways);
     const notes=[],groups=[],jn=[];
     const lab=id=>id.replace(/^\d+\|/,'');
     multi.forEach((run,n)=>{
-      const sol=solveChain(G,run.legs,run.before,run.after);
+      const sol=solveChain(G,run.chain,null,null);
       if(!sol){notes.push('Parcours '+(n+1)+' : routes introuvables.');return}
       if(sol.broken.length)notes.push('Discontinuités reconstituées (pointillés) : '+[...new Set(sol.broken)].map(lab).join(', ')+'.');
       if(sol.skipped.length)notes.push('Non trouvées : '+[...new Set(sol.skipped)].map(lab).join(', ')+'.');
-      groups.push({parts:sol.parts,legs:sol.legs,junctions:sol.junctions});
+      groups.push({parts:sol.parts.filter(p=>p.coords.some(inBox)),legs:sol.legs.filter(id=>id.startsWith(DEP+'|')),junctions:sol.junctions.filter(x=>inBox(x.pos))});
     });
     // Traversées d'agglomération et tronçons discontinus : calcul d'itinéraire IGN
     const gaps=groups.flatMap(g=>g.parts).filter(p=>p.type==='gap'&&p.d>150);
@@ -590,6 +621,11 @@ async function traceItineraire(){
         done++;
       }));
     }
+    groups.forEach(g=>{
+      const out=[];
+      g.parts.forEach(p=>clipLine(p.coords,BOX).forEach(cs=>out.push(Object.assign({},p,{coords:cs}))));
+      g.parts=out;
+    });
     if(itiGroup)map.removeLayer(itiGroup);
     itiGroup=L.featureGroup().addTo(map);
     groups.forEach((g,n)=>{
