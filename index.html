@@ -518,8 +518,13 @@ async function geocode(q){
 // Itinéraire : trait sombre fin à liseré blanc, posé sur la bande colorée du secteur
 const RUN_STYLE=[{color:'#111111'},{color:'#c2188f'}];
 let lastLegs=null,lastEnds=null;
+// Chronomètre : le temps écoulé s'ajoute au message d'état pendant le calcul
+let tStart=0,tTimer=null,tLast=null;
+const _setMsg=setMsg;
+setMsg=function(t,kind,retry){tLast=[t,kind,retry];_setMsg(t+(tStart&&kind!=='err'?'  ['+Math.round((Date.now()-tStart)/1000)+' s]':''),kind,retry)};
 async function traceItineraire(){
   if(!lastLegs)return;
+  tStart=Date.now();clearInterval(tTimer);tTimer=setInterval(()=>{if(tStart&&tLast)setMsg(tLast[0],tLast[1],tLast[2])},1000);
   const leg=$('legIti');if(leg)leg.innerHTML='';
   try{
     if(lastLegs.length<2){setMsg('Aucune suite de routes numérotées exploitable dans le PDF.','err');return}
@@ -586,8 +591,10 @@ async function traceItineraire(){
     if(nFail)notes.push(nFail+' traversée(s) en droite : calcul indisponible.');
     const sc=Object.entries(srcs).map(([d,s])=>d+':'+(s||'—')).join(' ');
     if(itiGroup.getLayers().length)map.fitBounds(itiGroup.getBounds(),{padding:[60,60]});
-    setMsg((fileName?fileName+' — ':'')+'itinéraire tracé ('+deps.length+' départements). Sources '+sc+'. '+notes.join(' '));
-  }catch(e){setMsg('Tracé impossible : '+e.message+'.','err',traceItineraire)}
+    const dur=Math.round((Date.now()-tStart)/1000);tStart=0;
+    setMsg((fileName?fileName+' — ':'')+'itinéraire tracé en '+dur+' s ('+deps.length+' départements). Sources '+sc+'. '+notes.join(' '));
+  }catch(e){tStart=0;setMsg('Tracé impossible : '+e.message+'.','err',traceItineraire)}
+  finally{clearInterval(tTimer);tStart=0}
 }
 
 // ---- Dépôt du PDF : bouton, ou n'importe où sur la carte ----
