@@ -185,38 +185,45 @@ async function readPdf(file){
 function normRoute(l,n,s){return (l==='DB'?'D':l)+String(+n)+(s||'')}
 
 // ==PARSE-START==
-// Découpe la rubrique « 4. DESCRIPTION DU TRAJET » en lignes d'itinéraire : « X 56 D764 - A jusqu'à B »
+// Rubrique « 4. DESCRIPTION DU TRAJET » du CERFA : on ne garde que le tableau (départements + itinéraire)
+function tableSection(txt){
+  const a=txt.search(/4\.\s*DESCRIPTION DU TRAJET/i);
+  let sec=a>=0?txt.slice(a):txt;
+  const b=sec.search(/5\.\s*DESCRIPTION DE LA CONFIGURATION/i);
+  return b>0?sec.slice(0,b):sec;
+}
+// Lignes du tableau : « X 44 D774 - Intersection D52/D774 jusqu'à ... » -> {dep, ref, text}
 function parseEntries(txt){
-  const a=txt.search(/4\.\s*DESCRIPTION DU TRAJET/i), b=txt.search(/5\.\s*DESCRIPTION DE LA CONFIGURATION/i);
-  const sec=(a>=0&&b>a)?txt.slice(a,b):txt;
-  const parts=sec.split(/(?:^|\s)X\s+(?=\d{2}\s)/);
+  const parts=tableSection(txt).split(/(?:^|\s)X\s+(?=\d{2}\s)/);
   parts.shift();
   const out=[];
   parts.forEach(p=>{
     const m=/^(\d{2})\s+([\s\S]*)$/.exec(p.trim());
     if(!m)return;
     const head=(m[2].split(/\s+-\s+/)[0]||'').replace(/\s+/g,' ').trim();
-    const r=/^(?:VC\s+)?([DN])\s?(\d{1,4})([A-Z]{0,2})$/.exec(head);
+    const r=/^(?:VC\s+)?([DNA])\s?(\d{1,4})([A-Z]{0,2})(?:\s*\(.*\))?$/.exec(head);
     out.push({dep:m[1],ref:r?normRoute(r[1],r[2],r[3]):null});
   });
   return out;
 }
-// Routes du Morbihan (56) et nombre de lignes
-function extractRoutes(txt){
-  const out={};
-  parseEntries(txt).forEach(e=>{if(e.dep==='56'&&e.ref)out[e.ref]=(out[e.ref]||0)+1});
-  return out;
+// Adresses de départ et d'arrivée (« Trajet en charge de ... à ... »)
+function parseEndpoints(txt){
+  const s=tableSection(txt).slice(0,2500);
+  const m=/Trajet en charge\s+de\s+([\s\S]+?)\s+à\s+([\s\S]+?)\s+(?:Retour à vide|Aller et retour)/i.exec(s);
+  if(!m)return null;
+  const c=t=>t.replace(/\s+/g,' ').trim();
+  return {from:c(m[1]),to:c(m[2])};
 }
-// Suites de routes du 56 dans l'ordre du PDF ; une suite s'arrête quand l'itinéraire sort du département
-function buildRuns(entries){
-  const runs=[];let cur=null;
+// Suite des routes numérotées dans l'ordre du tableau, tous départements
+function buildLegs(entries){
+  const legs=[];
   entries.forEach(e=>{
-    if(e.dep==='56'){
-      if(!cur){cur=[];runs.push(cur)}
-      if(e.ref&&cur[cur.length-1]!==e.ref)cur.push(e.ref);
-    }else cur=null;
+    if(!e.ref)return;
+    const id=e.dep+'|'+e.ref,last=legs[legs.length-1];
+    if(last&&last.id===id)return;
+    legs.push({id,dep:e.dep,ref:e.ref});
   });
-  return runs;
+  return legs;
 }
 // ==PARSE-END==
 
@@ -233,46 +240,38 @@ class Heap{
   push(k,v){const a=this.a;a.push([k,v]);let i=a.length-1;while(i>0){const p=(i-1)>>1;if(a[p][0]<=a[i][0])break;[a[p],a[i]]=[a[i],a[p]];i=p}}
   pop(){const a=this.a,t=a[0],l=a.pop();if(a.length){a[0]=l;let i=0;for(;;){let c=2*i+1;if(c>=a.length)break;if(c+1<a.length&&a[c+1][0]<a[c][0])c++;if(a[i][0]<=a[c][0])break;[a[i],a[c]]=[a[c],a[i]];i=c}}return t}
 }
-// Réponse Overpass -> graphe des routes citées (limité au département)
-function buildGraph(j){
-  const inside=new Set();
-  j.elements.forEach(e=>{if(e.type==='node')inside.add(e.id)});
-  const hasIn=inside.size>0;
-  const pos=new Map(),adj=new Map(),refNodes={},border={};
-  const add=(a,b,len,refs)=>{
-    if(!adj.has(a))adj.set(a,[]);if(!adj.has(b))adj.set(b,[]);
-    adj.get(a).push({to:b,len,refs});adj.get(b).push({to:a,len,refs});
-  };
-  j.elements.forEach(w=>{
-    if(w.type!=='way'||!w.geometry||!w.nodes)return;
-    const refs=(w.tags&&w.tags.ref||'').split(';').map(s=>s.replace(/\s+/g,'').toUpperCase()).filter(Boolean);
-    const ns=w.nodes,g=w.geometry;
-    for(let i=0;i<ns.length;i++){
-      const id=ns[i];
-      if(hasIn&&!inside.has(id))continue;
-      pos.set(id,[g[i].lat,g[i].lon]);
-      refs.forEach(r=>{(refNodes[r]=refNodes[r]||new Set()).add(id)});
-      [-1,1].forEach(d=>{
-        const k=i+d;if(k<0||k>=ns.length)return;
-        const nid=ns[k];
-        if(hasIn&&!inside.has(nid)){refs.forEach(r=>{(border[r]=border[r]||new Set()).add(id)});return}
-        if(d===1)add(id,nid,hav([g[i].lat,g[i].lon],[g[k].lat,g[k].lon]),refs);
-      });
-    }
+// ways : [{refs:['44|D774'], coords:[[lat,lon],...]}] -> graphe ; les nœuds sont identifiés par leur coordonnée (jonction automatique entre sources et départements)
+function buildGraph(ways){
+  const ids=new Map(),pos=new Map(),adj=new Map(),refNodes={};
+  const nid=c=>{const k=c[0].toFixed(6)+','+c[1].toFixed(6);let i=ids.get(k);if(i===undefined){i=ids.size+1;ids.set(k,i);pos.set(i,c);adj.set(i,[])}return i};
+  ways.forEach(w=>{
+    let prev=null;
+    w.coords.forEach(c=>{
+      const id=nid(c);
+      w.refs.forEach(r=>{(refNodes[r]=refNodes[r]||new Set()).add(id)});
+      if(prev!==null&&prev!==id){
+        const len=hav(pos.get(prev),c);
+        adj.get(prev).push({to:id,len,refs:w.refs});adj.get(id).push({to:prev,len,refs:w.refs});
+      }
+      prev=id;
+    });
   });
-  return {pos,adj,refNodes,border};
+  return {pos,adj,refNodes};
 }
-// Plus court chemin ; les arêtes d'une autre route citée coûtent 4 fois plus cher que celles de la route suivie
-function dijkstra(adj,src,leg,targets){
+// Plus court chemin ; une arête d'une autre route citée coûte 4 fois plus ; exploration bornée autour de la cible
+function dijkstra(G,src,leg,targets){
   const dist=new Map([[src,0]]),prev=new Map(),done=new Set(),h=new Heap();
+  let dmin=Infinity;targets.forEach(t=>{const d=hav(G.pos.get(src),G.pos.get(t));if(d<dmin)dmin=d});
+  const cap=Math.max(8000,dmin*3);
   h.push(0,src);
-  const left=targets?new Set(targets):null;
+  const left=new Set(targets);
   while(h.size){
     const [d,u]=h.pop();
     if(done.has(u))continue;
+    if(d>cap)break;
     done.add(u);
-    if(left){left.delete(u);if(!left.size)break}
-    for(const e of adj.get(u)||[]){
+    left.delete(u);if(!left.size)break;
+    for(const e of G.adj.get(u)||[]){
       if(done.has(e.to))continue;
       const nd=d+(e.refs.includes(leg)?e.len:e.len*4);
       if(nd<(dist.has(e.to)?dist.get(e.to):Infinity)){dist.set(e.to,nd);prev.set(e.to,u);h.push(nd,e.to)}
@@ -289,12 +288,12 @@ function spread(list,k){
   if(list.length<=k)return list;
   const st=list.length/k;return Array.from({length:k},(_,i)=>list[Math.floor(i*st)]);
 }
-// Paires de nœuds proches entre deux routes (rond-points, bretelles sans ref) : distance croissante, lieux distincts
+// Paires de nœuds proches entre deux routes (rond-points, bretelles) : distance croissante, lieux distincts
 function nearPairs(G,A,B){
   for(const deg of [0.002,0.01,0.05,0.4]){
-    const key=(p)=>Math.floor(p[0]/deg)+','+Math.floor(p[1]/(deg*1.5));
+    const key=p=>Math.floor(p[0]/deg)+','+Math.floor(p[1]/(deg*1.5));
     const grid=new Map();
-    B.forEach(n=>{const p=G.pos.get(n),k=key(p);if(!grid.has(k))grid.set(k,[]);grid.get(k).push(n)});
+    B.forEach(n=>{const k=key(G.pos.get(n));if(!grid.has(k))grid.set(k,[]);grid.get(k).push(n)});
     const pairs=[];
     A.forEach(a=>{
       const p=G.pos.get(a),cy=Math.floor(p[0]/deg),cx=Math.floor(p[1]/(deg*1.5));
@@ -323,29 +322,33 @@ function junctionCands(G,ra,rb){
   return nearPairs(G,A,B);
 }
 function endCands(G,r){
-  let ns=[...(G.border[r]||[])];
-  if(!ns.length)ns=[...G.refNodes[r]].filter(n=>(G.adj.get(n)||[]).filter(e=>e.refs.includes(r)).length===1);
+  let ns=[...G.refNodes[r]].filter(n=>G.adj.get(n).filter(e=>e.refs.includes(r)).length===1);
   if(!ns.length)ns=[...G.refNodes[r]];
   return spread(ns,12).map(n=>({a:n,b:n,gap:0}));
 }
-// Cheminement d'une suite de routes : choix des intersections par programmation dynamique
-function solveRun(G,refs){
-  const skipped=refs.filter(r=>!G.refNodes[r]);
-  const legs=refs.filter(r=>G.refNodes[r]);
+function nearestNode(G,set,pt){
+  let b=null,bd=Infinity;
+  set.forEach(n=>{const d=hav(pt,G.pos.get(n));if(d<bd){bd=d;b=n}});
+  return b;
+}
+// Cheminement de toute la suite de routes (tous départements) : choix des intersections par programmation dynamique
+function solveChain(G,legIds,start,end){
+  const skipped=legIds.filter(r=>!G.refNodes[r]);
+  const legs=legIds.filter(r=>G.refNodes[r]);
   if(!legs.length)return null;
   const L=legs.length;
-  const C=[endCands(G,legs[0])];
+  const C=[start?[{a:null,b:nearestNode(G,G.refNodes[legs[0]],start),gap:0}]:endCands(G,legs[0])];
   for(let k=0;k<L-1;k++){
     let c=junctionCands(G,legs[k],legs[k+1]);
-    if(!c.length)c=endCands(G,legs[k]).slice(0,1).map(x=>({a:x.a,b:endCands(G,legs[k+1])[0].b,gap:1e5}));
+    if(!c.length)c=[{a:endCands(G,legs[k])[0].a,b:endCands(G,legs[k+1])[0].b,gap:1e5}];
     C.push(c);
   }
-  C.push(endCands(G,legs[L-1]));
+  C.push(end?[{a:nearestNode(G,G.refNodes[legs[L-1]],end),b:null,gap:0}]:endCands(G,legs[L-1]));
   const dp=[C[0].map(()=>0)],back=[];
   for(let k=0;k<L;k++){
     const targets=new Set(C[k+1].map(x=>x.a));
     const cost=C[k].map(u=>{
-      const {dist}=dijkstra(G.adj,u.b,legs[k],targets);
+      const {dist}=dijkstra(G,u.b,legs[k],targets);
       return C[k+1].map(v=>dist.has(v.a)?dist.get(v.a):1e7+hav(G.pos.get(u.b),G.pos.get(v.a))*10);
     });
     const nd=[],bk=[];
@@ -363,21 +366,31 @@ function solveRun(G,refs){
   const parts=[],junctions=[],broken=[];
   for(let k=0;k<L;k++){
     const en=C[k][idx[k]].b,ex=C[k+1][idx[k+1]].a;
-    const {prev}=dijkstra(G.adj,en,legs[k],new Set([ex]));
+    const {prev}=dijkstra(G,en,legs[k],new Set([ex]));
     const p=pathTo(prev,en,ex);
     const coords=p?p.map(n=>G.pos.get(n)):[G.pos.get(en),G.pos.get(ex)];
-    if(p)parts.push({type:'road',ref:legs[k],coords});
-    else{broken.push(legs[k]);parts.push({type:'gap',ref:legs[k]+' (route OSM discontinue)',coords,d:hav(coords[0],coords[1])})}
+    if(p)parts.push({type:'road',ref:legs[k],li:k,coords});
+    else{broken.push(legs[k]);parts.push({type:'gap',ref:legs[k],li:k,coords,d:hav(coords[0],coords[1])})}
     if(k<L-1){
       const a=C[k+1][idx[k+1]].a,b=C[k+1][idx[k+1]].b;
-      junctions.push({pos:G.pos.get(a),from:legs[k],to:legs[k+1]});
+      junctions.push({pos:G.pos.get(a),from:legs[k],to:legs[k+1],li:k});
       if(a!==b){
         const pa=G.pos.get(a),pb=G.pos.get(b);
-        parts.push({type:'gap',ref:legs[k]+' → '+legs[k+1],coords:[pa,pb],d:hav(pa,pb)});
+        parts.push({type:'gap',ref:legs[k]+' → '+legs[k+1],li:k+.5,coords:[pa,pb],d:hav(pa,pb)});
       }
     }
   }
-  return {legs,skipped,broken,parts,junctions};
+  return {legs,skipped,broken,parts,junctions,first:G.pos.get(C[0][idx[0]].b),last:G.pos.get(C[L][idx[L]].a)};
+}
+// Sépare l'aller du retour au point le plus éloigné du départ (s'il n'est pas à l'extrémité du parcours)
+function splitTurn(sol,origin){
+  const J=sol.junctions;
+  if(J.length<4)return null;
+  let bi=-1,bd=-1;
+  J.forEach((x,i)=>{const d=hav(origin,x.pos);if(d>bd){bd=d;bi=i}});
+  if(hav(origin,sol.last)>=bd)return null;
+  if(bi<J.length*.1||bi>J.length*.9)return null;
+  return bi;
 }
 function bearing(a,b){
   const y=Math.sin((b[1]-a[1])*RAD)*Math.cos(b[0]*RAD);
@@ -396,10 +409,10 @@ function arrowPoints(line,step){
 }
 // ==ROUTING-END==
 
-// ---- Itinéraire OpenStreetMap ----
-const OVP=['https://overpass-api.de/api/interpreter','https://overpass.private.coffee/api/interpreter','https://overpass.kumi.systems/api/interpreter','https://lz4.overpass-api.de/api/interpreter'];
+// ---- Services IGN (Géoplateforme) et OpenStreetMap ----
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
-// Les serveurs Overpass sont souvent saturés (502/504/429) : 3 tours sur les 4 serveurs, avec pause entre les tours
+const OVP=['https://overpass-api.de/api/interpreter','https://overpass.private.coffee/api/interpreter','https://overpass.kumi.systems/api/interpreter','https://lz4.overpass-api.de/api/interpreter'];
+// Les serveurs Overpass sont souvent saturés : 3 tours sur les 4 serveurs, avec pause entre les tours
 async function overpass(q){
   let err;
   for(let tour=0;tour<3;tour++){
@@ -410,73 +423,170 @@ async function overpass(q){
         const j=await r.json();
         if(!j.elements||(!j.elements.length&&j.remark))throw new Error('serveur surchargé');
         return j;
-      }catch(e){err=e;setMsg('OpenStreetMap occupé ('+e.message+'), nouvel essai '+(tour*OVP.length+i+2)+'/'+(3*OVP.length)+'…')}
+      }catch(e){err=e}
     }
     await wait(4000*(tour+1));
   }
   throw err;
 }
-async function osrmBridge(a,b){
-  const u='https://router.project-osrm.org/route/v1/driving/'+a[1]+','+a[0]+';'+b[1]+','+b[0]+'?overview=full&geometries=geojson';
+// Routes numérotées de la BD TOPO (IGN), par département : attribut cpx_numero
+async function fetchIGN(dep,refs){
+  const cql='cpx_numero IN ('+refs.map(r=>"'"+r+"'").join(',')+") AND (code_insee_de_la_commune_gauche LIKE '"+dep+"%' OR code_insee_de_la_commune_droite LIKE '"+dep+"%')";
+  const ways=[],N=2000;
+  for(let page=0;page<15;page++){
+    const u='https://data.geopf.fr/wfs/ows?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES='+encodeURIComponent('BDTOPO_V3:troncon_de_route')
+      +'&OUTPUTFORMAT='+encodeURIComponent('application/json')+'&SRSNAME='+encodeURIComponent('EPSG:4326')
+      +'&COUNT='+N+'&STARTINDEX='+(page*N)+'&CQL_FILTER='+encodeURIComponent(cql);
+    const r=await fetch(u);
+    if(!r.ok)throw new Error('IGN HTTP '+r.status);
+    const j=await r.json();
+    const fs=j.features||[];
+    fs.forEach(f=>{
+      const g=f.geometry,num=f.properties&&String(f.properties.cpx_numero||'').replace(/\s+/g,'').toUpperCase();
+      if(!g||!num||!refs.includes(num))return;
+      const lines=g.type==='MultiLineString'?g.coordinates:g.type==='LineString'?[g.coordinates]:[];
+      lines.forEach(cs=>{
+        if(cs.length<2)return;
+        // GeoServer peut renvoyer lat/lon : on détecte l'ordre
+        const sw=cs[0][0]>40&&cs[0][0]<52&&cs[0][1]>-6&&cs[0][1]<11;
+        ways.push({refs:[dep+'|'+num],coords:cs.map(c=>sw?[c[0],c[1]]:[c[1],c[0]])});
+      });
+    });
+    if(fs.length<N)break;
+  }
+  return ways;
+}
+async function fetchOSM(dep,refs){
+  const rx=refs.map(r=>{const k=/^([DNA])(\d+)(.*)$/.exec(r);return k?k[1]+' ?'+k[2]+k[3]:r}).join('|');
+  const q='[out:json][timeout:90];area["boundary"="administrative"]["admin_level"="6"]["ref:INSEE"="'+dep+'"]->.d;'
+    +'way(area.d)["highway"]["highway"!~"track|path|service|footway|cycleway|pedestrian|steps|bridleway"]'
+    +'["ref"~"(^|;) ?('+rx+') ?(;|$)"];out geom;';
+  const j=await overpass(q);
+  const ways=[];
+  j.elements.forEach(w=>{
+    if(w.type!=='way'||!w.geometry||w.geometry.length<2)return;
+    const rs=(w.tags&&w.tags.ref||'').split(';').map(s=>s.replace(/\s+/g,'').toUpperCase()).filter(r=>refs.includes(r));
+    if(rs.length)ways.push({refs:rs.map(r=>dep+'|'+r),coords:w.geometry.map(p=>[p.lat,p.lon])});
+  });
+  return ways;
+}
+// IGN d'abord ; OpenStreetMap seulement pour les routes que l'IGN n'a pas renvoyées
+async function fetchDept(dep,refs){
+  let ways=[],src=[];
+  try{ways=await fetchIGN(dep,refs);if(ways.length)src.push('IGN')}catch(e){ways=[]}
+  const have=new Set(ways.map(w=>w.refs[0]));
+  const missing=refs.filter(r=>!have.has(dep+'|'+r));
+  if(missing.length){
+    try{const o=await fetchOSM(dep,missing);if(o.length){ways=ways.concat(o);src.push('OSM')}}catch(e){}
+  }
+  return {ways,src};
+}
+async function ignRoute(a,b){
+  const u='https://data.geopf.fr/navigation/itineraire?resource=bdtopo-osrm&profile=car&optimization=fastest&getSteps=false&geometryFormat=geojson'
+    +'&start='+a[1]+','+a[0]+'&end='+b[1]+','+b[0];
   const r=await fetch(u);
+  if(!r.ok)throw new Error('IGN HTTP '+r.status);
+  const j=await r.json();
+  const cs=j.geometry&&j.geometry.coordinates;
+  if(!cs||!cs.length)throw new Error('pas de route');
+  return cs.map(c=>[c[1],c[0]]);
+}
+async function osrmBridge(a,b){
+  const r=await fetch('https://router.project-osrm.org/route/v1/driving/'+a[1]+','+a[0]+';'+b[1]+','+b[0]+'?overview=full&geometries=geojson');
   if(!r.ok)throw new Error('HTTP '+r.status);
   const j=await r.json();
   if(!j.routes||!j.routes[0])throw new Error('pas de route');
   return j.routes[0].geometry.coordinates.map(c=>[c[1],c[0]]);
 }
-// Itinéraire : trait sombre fin à liseré blanc, posé sur la bande colorée du secteur (la couleur reste visible de chaque côté)
+async function bridge(a,b){
+  try{return await ignRoute(a,b)}catch(e){return await osrmBridge(a,b)}
+}
+async function geocode(q){
+  const tries=[q];const k=q.indexOf(',');if(k>0)tries.push(q.slice(k+1).trim());
+  for(const t of tries){
+    try{
+      const r=await fetch('https://data.geopf.fr/geocodage/search?limit=1&q='+encodeURIComponent(t));
+      if(!r.ok)continue;
+      const f=((await r.json()).features||[])[0];
+      if(f&&f.properties.score>=0.4)return [f.geometry.coordinates[1],f.geometry.coordinates[0]];
+    }catch(e){}
+  }
+  return null;
+}
+
+// ---- Tracé ----
+// Itinéraire : trait sombre fin à liseré blanc, posé sur la bande colorée du secteur
 const RUN_STYLE=[{color:'#111111'},{color:'#c2188f'}];
+let lastLegs=null,lastEnds=null;
 async function traceItineraire(){
-  if(!lastRuns)return;
-  const multi=lastRuns.filter(r=>r.length>=2),single=lastRuns.filter(r=>r.length<2);
+  if(!lastLegs)return;
   const leg=$('legIti');if(leg)leg.innerHTML='';
   try{
-    if(!multi.length){setMsg('Aucune suite de routes du Morbihan exploitable dans le PDF.','err');return}
-    const refs=[...new Set(lastRuns.flat())];
-    const rx=refs.map(r=>{const k=/^([DN])(\d+)(.*)$/.exec(r);return k?k[1]+' ?'+k[2]+k[3]:r}).join('|');
-    setMsg('Interrogation d\'OpenStreetMap…');
-    const q='[out:json][timeout:90];area["boundary"="administrative"]["admin_level"="6"]["ref:INSEE"="56"]->.d;'
-      +'way(area.d)["highway"]["highway"!~"track|path|service|footway|cycleway|pedestrian|steps|bridleway"]'
-      +'["ref"~"(^|;) ?('+rx+') ?(;|$)"]->.w;.w out geom;node(w.w)(area.d);out ids;';
-    const j=await overpass(q);
-    if(!j.elements.some(e=>e.type==='way'))throw new Error('aucune route renvoyée par OpenStreetMap');
-    setMsg('Calcul de l\'itinéraire…');
-    await new Promise(r=>setTimeout(r,30));
-    const G=buildGraph(j);
+    if(lastLegs.length<2){setMsg('Aucune suite de routes numérotées exploitable dans le PDF.','err');return}
+    const byDep={};
+    lastLegs.forEach(l=>(byDep[l.dep]=byDep[l.dep]||new Set()).add(l.ref));
+    const deps=Object.keys(byDep);
+    const ways=[],notes=[],srcs={};
+    for(let i=0;i<deps.length;i++){
+      setMsg('Routes du département '+deps[i]+' ('+(i+1)+'/'+deps.length+')…');
+      const r=await fetchDept(deps[i],[...byDep[deps[i]]]);
+      r.ways.forEach(w=>ways.push(w));srcs[deps[i]]=r.src.join('+');
+    }
+    if(!ways.length)throw new Error('aucune route renvoyée par l\'IGN ni par OpenStreetMap');
+    setMsg('Adresses de départ et d\'arrivée…');
+    let start=null,end=null;
+    if(lastEnds){[start,end]=await Promise.all([geocode(lastEnds.from),geocode(lastEnds.to)])}
+    setMsg('Calcul de l\'itinéraire ('+lastLegs.length+' routes)…');
+    await wait(30);
+    const G=buildGraph(ways);
+    const sol=solveChain(G,lastLegs.map(l=>l.id),start,end);
+    if(!sol)throw new Error('routes introuvables');
+    const lab=id=>id.replace('|',' ');
+    if(sol.broken.length)notes.push('Discontinuités reconstituées (pointillés) : '+[...new Set(sol.broken)].map(lab).join(', ')+'.');
+    if(sol.skipped.length)notes.push('Non trouvées : '+[...new Set(sol.skipped)].map(lab).join(', ')+'.');
+    // Aller / retour
+    const origin=start||sol.first;
+    const cut=splitTurn(sol,origin);
+    const groups=cut===null?[sol.parts.slice()]:[sol.parts.filter(p=>p.li<cut+.5),sol.parts.filter(p=>p.li>cut+.5)];
+    const jn=cut===null?[sol.junctions]:[sol.junctions.filter(x=>x.li<=cut),sol.junctions.filter(x=>x.li>cut)];
+    if(start)groups[0].unshift({type:'gap',ref:'Départ',coords:[start,sol.first],d:hav(start,sol.first)});
+    if(cut===null){if(end)groups[0].push({type:'gap',ref:'Arrivée',coords:[sol.last,end],d:hav(sol.last,end)})}
+    else if(end){const tp=sol.junctions[cut].pos;groups[0].push({type:'gap',ref:'Destination',coords:[tp,end],d:hav(tp,end)})}
+    // Traversées d'agglomération et tronçons discontinus : calcul d'itinéraire IGN
+    const gaps=groups.flat().filter(p=>p.type==='gap'&&p.d>150);
+    let done=0,nFail=0;
+    for(let i=0;i<gaps.length;i+=4){
+      setMsg('Traversées d\'agglomération : '+done+'/'+gaps.length+'…');
+      await Promise.all(gaps.slice(i,i+4).map(async p=>{
+        try{p.coords=await bridge(p.coords[0],p.coords[1])}catch(e){nFail++}
+        done++;
+      }));
+    }
     if(itiGroup)map.removeLayer(itiGroup);
     itiGroup=L.featureGroup().addTo(map);
-    const notes=[];let nBridge=0,nFail=0;
-    for(let n=0;n<multi.length;n++){
-      const sol=solveRun(G,multi[n]);
-      if(!sol){notes.push('Parcours '+(n+1)+' : routes introuvables dans OpenStreetMap.');continue}
-      if(sol.broken.length)notes.push('Parcours '+(n+1)+' : '+[...new Set(sol.broken)].join(', ')+' discontinue(s) dans OSM, reconstituée(s) (pointillés).');
-      if(sol.skipped.length)notes.push('Parcours '+(n+1)+' : '+sol.skipped.join(', ')+' non trouvée(s) dans OSM.');
+    groups.forEach((parts,n)=>{
       const st=RUN_STYLE[n%RUN_STYLE.length],grp=L.featureGroup(),full=[];
-      for(const p of sol.parts){
-        let c=p.coords;
-        if(p.type==='gap'&&p.d&&p.d>150){
-          setMsg('Traversée d\'agglomération : '+p.ref+'…');
-          try{c=await osrmBridge(p.coords[0],p.coords[1]);nBridge++}catch(e){nFail++}
-        }
+      parts.forEach(p=>{
         const dash=p.type==='road'?null:'7 7';
-        L.polyline(c,{pane:'itiPane',color:'#fff',weight:5,opacity:1,dashArray:dash,interactive:false}).addTo(grp);
-        L.polyline(c,{pane:'itiPane',color:st.color,weight:3,opacity:1,dashArray:dash}).bindPopup('<b>'+esc(p.ref)+'</b>').addTo(grp);
-        c.forEach(x=>full.push(x));
-      }
-      arrowPoints(full,2500).forEach(a=>L.marker(a.pos,{pane:'itiPane',interactive:false,icon:L.divIcon({className:'',iconSize:[16,16],iconAnchor:[8,8],html:'<div class="arw" style="transform:rotate('+(a.brg-90)+'deg)">▶</div>'})}).addTo(grp));
-      sol.junctions.forEach(x=>L.circleMarker(x.pos,{pane:'itiPane',radius:5,color:st.color,weight:3,fillColor:'#fff',fillOpacity:1}).bindPopup(esc(x.from)+' → '+esc(x.to)).addTo(grp));
+        L.polyline(p.coords,{pane:'itiPane',color:'#fff',weight:5,opacity:1,dashArray:dash,interactive:false}).addTo(grp);
+        L.polyline(p.coords,{pane:'itiPane',color:st.color,weight:3,opacity:1,dashArray:dash}).bindPopup('<b>'+esc(p.ref.replace('|',' '))+'</b>').addTo(grp);
+        p.coords.forEach(x=>full.push(x));
+      });
+      arrowPoints(full,6000).forEach(a=>L.marker(a.pos,{pane:'itiPane',interactive:false,icon:L.divIcon({className:'',iconSize:[16,16],iconAnchor:[8,8],html:'<div class="arw" style="transform:rotate('+(a.brg-90)+'deg)">▶</div>'})}).addTo(grp));
+      jn[n].forEach(x=>L.circleMarker(x.pos,{pane:'itiPane',radius:4,color:st.color,weight:2,fillColor:'#fff',fillOpacity:1}).bindPopup(esc(lab(x.from))+' → '+esc(lab(x.to))).addTo(grp));
       grp.addTo(itiGroup);
-      const name='Parcours '+(n+1)+(multi.length===2?(n===0?' (aller)':' (retour)'):'');
+      const name='Parcours'+(groups.length===2?(n===0?' aller':' retour'):'');
+      const ds=[];parts.forEach(p=>{const d=p.ref.split('|')[0];if(/^\d{2}$/.test(d)&&ds[ds.length-1]!==d)ds.push(d)});
       if(!n&&leg)leg.insertAdjacentHTML('beforeend','<h2>Itinéraire du convoi</h2>');
       const d=document.createElement('div');d.className='lg';
-      d.innerHTML='<span class="ln" style="border-color:'+st.color+'"></span><label><input type="checkbox" checked> <b>'+name+'</b><span class="sub">'+esc(sol.legs.join(' → '))+'</span></label>';
+      d.innerHTML='<span class="ln" style="border-color:'+st.color+'"></span><label><input type="checkbox" checked> <b>'+name+'</b><span class="sub">Départements : '+esc(ds.join(' → '))+'</span></label>';
       d.querySelector('input').onchange=e=>e.target.checked?grp.addTo(itiGroup):itiGroup.removeLayer(grp);
       if(leg)leg.append(d);
-    }
-    if(single.length)notes.push('Tronçons isolés non tracés (le convoi ressort aussitôt du département) : '+[...new Set(single.map(r=>r[0]))].join(', ')+'.');
-    if(nFail)notes.push(nFail+' traversée(s) d\'agglomération en pointillés droits (calcul indisponible).');
+    });
+    if(nFail)notes.push(nFail+' traversée(s) en droite : calcul indisponible.');
+    const sc=Object.entries(srcs).map(([d,s])=>d+':'+(s||'—')).join(' ');
     if(itiGroup.getLayers().length)map.fitBounds(itiGroup.getBounds(),{padding:[60,60]});
-    setMsg((fileName?fileName+' — ':'')+'itinéraire tracé.'+(notes.length?' '+notes.join(' '):''));
+    setMsg((fileName?fileName+' — ':'')+'itinéraire tracé ('+deps.length+' départements). Sources '+sc+'. '+notes.join(' '));
   }catch(e){setMsg('Tracé impossible : '+e.message+'.','err',traceItineraire)}
 }
 
@@ -488,10 +598,11 @@ async function handle(file){
   try{
     fileName=file.name;
     setMsg('Lecture du PDF…');
-    const entries=parseEntries(await readPdf(file));
-    const n=new Set(entries.filter(e=>e.dep==='56'&&e.ref).map(e=>e.ref)).size;
-    if(!n){setMsg('Aucune route du 56 détectée : ce PDF ne ressemble pas à une demande d\'avis du Morbihan.','err');return}
-    lastRuns=buildRuns(entries);
+    const txt=await readPdf(file);
+    const entries=parseEntries(txt);
+    lastLegs=buildLegs(entries);
+    lastEnds=parseEndpoints(txt);
+    if(lastLegs.length<2){setMsg('Aucune route numérotée détectée dans le tableau « 4. Description du trajet » : ce PDF ne ressemble pas à une demande d\'avis.','err');return}
     if(itiGroup){map.removeLayer(itiGroup);itiGroup=null}
     const leg=$('legIti');if(leg)leg.innerHTML='';
     await traceItineraire();
