@@ -486,7 +486,7 @@ async function overpass(q){
         const r=await fetch(OVP[i],{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'data='+encodeURIComponent(q)});
         if(!r.ok)throw new Error('HTTP '+r.status);
         const j=await r.json();
-        if(!j.elements||(!j.elements.length&&j.remark))throw new Error('serveur surchargé');
+        if(!j.elements||(!j.elements.length&&j.remark))throw new Error('serveur surchargé'+(j.remark?' : '+String(j.remark).slice(0,100):''));
         return j;
       }catch(e){err=e}
     }
@@ -494,16 +494,38 @@ async function overpass(q){
   }
   throw err;
 }
+const DEPBOX={'56':[47.28,-3.95,48.20,-1.95],'22':[48.00,-3.70,49.00,-2.00],'29':[47.70,-5.20,48.80,-3.30],'35':[47.60,-2.30,48.75,-1.00],'44':[46.85,-2.60,47.85,-0.90],'49':[46.85,-1.35,47.85,0.25],'53':[47.65,-1.30,48.55,-0.10],'72':[47.55,-0.50,48.55,0.95]};
 // Routes numérotées de la BD TOPO (IGN), par département : attribut cpx_numero
 async function fetchIGN(dep,refs){
-  const cql='cpx_numero IN ('+refs.map(r=>"'"+r+"'").join(',')+") AND (code_insee_de_la_commune_gauche LIKE '"+dep+"%' OR code_insee_de_la_commune_droite LIKE '"+dep+"%')";
+  const list=refs.map(r=>"'"+r+"'").join(',');
+  // Le WFS renvoie 400 si un nom d'attribut est inconnu : on essaie plusieurs formulations du filtre
+  const V=[
+    ['A',"cpx_numero IN ("+list+") AND (code_insee_de_la_commune_gauche LIKE '"+dep+"%' OR code_insee_de_la_commune_droite LIKE '"+dep+"%')"],
+    ['B',"cpx_numero IN ("+list+") AND (insee_commune_gauche LIKE '"+dep+"%' OR insee_commune_droite LIKE '"+dep+"%')"],
+    ...(DEPBOX[dep]?[
+    ['C',"cpx_numero IN ("+list+") AND BBOX(geometrie,"+DEPBOX[dep][1]+","+DEPBOX[dep][0]+","+DEPBOX[dep][3]+","+DEPBOX[dep][2]+",'EPSG:4326')"],
+    ['D',"cpx_numero IN ("+list+") AND BBOX(geometrie,"+DEPBOX[dep][0]+","+DEPBOX[dep][1]+","+DEPBOX[dep][2]+","+DEPBOX[dep][3]+",'EPSG:4326')"]]:[])
+  ];
+  const pref=LS('igvar');if(pref){const k=V.findIndex(v=>v[0]===pref);if(k>0)V.unshift(V.splice(k,1)[0])}
+  let lastErr='';
+  for(const [vn,cql] of V){
+    try{
+      const ways=await fetchIGNq(dep,refs,cql,vn);
+      if(ways.length){LS('igvar',vn);return ways}
+      lastErr='variante '+vn+' : 0 tronçon';
+    }catch(e){netErr.push('IGN['+vn+'] '+e.message)}
+  }
+  if(lastErr)netErr.push('IGN '+lastErr);
+  return [];
+}
+async function fetchIGNq(dep,refs,cql){
   const ways=[],N=2000;
   for(let page=0;page<15;page++){
     const u='https://data.geopf.fr/wfs/ows?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES='+encodeURIComponent('BDTOPO_V3:troncon_de_route')
       +'&OUTPUTFORMAT='+encodeURIComponent('application/json')+'&SRSNAME='+encodeURIComponent('EPSG:4326')
       +'&COUNT='+N+'&STARTINDEX='+(page*N)+'&CQL_FILTER='+encodeURIComponent(cql);
     const r=await fetch(u);
-    if(!r.ok)throw new Error('IGN HTTP '+r.status);
+    if(!r.ok){let t='';try{t=(await r.text()).replace(/<[^>]+>/g,' ').replace(/\s+/g,' ').trim().slice(0,160)}catch(e){}throw new Error('HTTP '+r.status+(t?' « '+t+' »':''))}
     const j=await r.json();
     const fs=j.features||[];
     fs.forEach(f=>{
@@ -512,9 +534,12 @@ async function fetchIGN(dep,refs){
       const lines=g.type==='MultiLineString'?g.coordinates:g.type==='LineString'?[g.coordinates]:[];
       lines.forEach(cs=>{
         if(cs.length<2)return;
-        // GeoServer peut renvoyer lat/lon : on détecte l'ordre
         const sw=cs[0][0]>40&&cs[0][0]<52&&cs[0][1]>-6&&cs[0][1]<11;
-        ways.push({refs:[dep+'|'+num],coords:cs.map(c=>sw?[c[0],c[1]]:[c[1],c[0]])});
+        const pts=cs.map(c=>sw?[c[0],c[1]]:[c[1],c[0]]);
+        // variantes par emprise : on écarte ce qui sort du département
+        const b=DEPBOX[dep];
+        if(b&&!pts.some(p=>p[0]>=b[0]&&p[0]<=b[2]&&p[1]>=b[1]&&p[1]<=b[3]))return;
+        ways.push({refs:[dep+'|'+num],coords:pts});
       });
     });
     if(fs.length<N)break;

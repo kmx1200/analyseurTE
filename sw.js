@@ -1,6 +1,6 @@
 // Service worker : coque de l'application + bibliothèques (Leaflet, pdf.js) en cache pour un lancement hors ligne.
 // Les calculs (IGN, Overpass, OSRM) et les tuiles de carte passent toujours par le réseau.
-const VERSION='analyseur-te-v2';
+const VERSION='analyseur-te-v3';
 const SHELL=['./','./index.html','./manifest.webmanifest','./icon-192.png','./icon-512.png'];
 const LIBS=[
   'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css',
