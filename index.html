@@ -225,6 +225,17 @@ function buildLegs(entries){
   });
   return legs;
 }
+// Suites de routes d'un département, dans l'ordre du tableau (une suite s'arrête quand l'itinéraire en sort)
+function buildRuns(entries,dep){
+  const runs=[];let cur=null;
+  entries.forEach(e=>{
+    if(e.dep===dep){
+      if(!cur){cur=[];runs.push(cur)}
+      if(e.ref&&(!cur.length||cur[cur.length-1]!==dep+'|'+e.ref))cur.push(dep+'|'+e.ref);
+    }else cur=null;
+  });
+  return runs;
+}
 // ==PARSE-END==
 
 // ==ROUTING-START==
@@ -517,48 +528,37 @@ async function geocode(q){
 // ---- Tracé ----
 // Itinéraire : trait sombre fin à liseré blanc, posé sur la bande colorée du secteur
 const RUN_STYLE=[{color:'#111111'},{color:'#c2188f'}];
-let lastLegs=null,lastEnds=null;
+let lastEntries=null;
 // Chronomètre : le temps écoulé s'ajoute au message d'état pendant le calcul
 let tStart=0,tTimer=null,tLast=null;
 const _setMsg=setMsg;
 setMsg=function(t,kind,retry){tLast=[t,kind,retry];_setMsg(t+(tStart&&kind!=='err'?'  ['+Math.round((Date.now()-tStart)/1000)+' s]':''),kind,retry)};
+const DEP='56';   // calcul limité au Morbihan
 async function traceItineraire(){
-  if(!lastLegs)return;
+  if(!lastEntries)return;
   tStart=Date.now();clearInterval(tTimer);tTimer=setInterval(()=>{if(tStart&&tLast)setMsg(tLast[0],tLast[1],tLast[2])},1000);
   const leg=$('legIti');if(leg)leg.innerHTML='';
   try{
-    if(lastLegs.length<2){setMsg('Aucune suite de routes numérotées exploitable dans le PDF.','err');return}
-    const byDep={};
-    lastLegs.forEach(l=>(byDep[l.dep]=byDep[l.dep]||new Set()).add(l.ref));
-    const deps=Object.keys(byDep);
-    const ways=[],notes=[],srcs={};
-    for(let i=0;i<deps.length;i++){
-      setMsg('Routes du département '+deps[i]+' ('+(i+1)+'/'+deps.length+')…');
-      const r=await fetchDept(deps[i],[...byDep[deps[i]]]);
-      r.ways.forEach(w=>ways.push(w));srcs[deps[i]]=r.src.join('+');
-    }
-    if(!ways.length)throw new Error('aucune route renvoyée par l\'IGN ni par OpenStreetMap');
-    setMsg('Adresses de départ et d\'arrivée…');
-    let start=null,end=null;
-    if(lastEnds){[start,end]=await Promise.all([geocode(lastEnds.from),geocode(lastEnds.to)])}
-    setMsg('Calcul de l\'itinéraire ('+lastLegs.length+' routes)…');
+    const runs=buildRuns(lastEntries,DEP),multi=runs.filter(r=>r.length>=2),single=runs.filter(r=>r.length<2);
+    if(!multi.length){setMsg('Aucune suite de routes du Morbihan exploitable dans le PDF.','err');return}
+    const refs=[...new Set(runs.flat().map(id=>id.split('|')[1]))];
+    setMsg('Routes du Morbihan (IGN)…');
+    const r=await fetchDept(DEP,refs);
+    if(!r.ways.length)throw new Error('aucune route renvoyée par l\'IGN ni par OpenStreetMap');
+    setMsg('Calcul de l\'itinéraire…');
     await wait(30);
-    const G=buildGraph(ways);
-    const sol=solveChain(G,lastLegs.map(l=>l.id),start,end);
-    if(!sol)throw new Error('routes introuvables');
-    const lab=id=>id.replace('|',' ');
-    if(sol.broken.length)notes.push('Discontinuités reconstituées (pointillés) : '+[...new Set(sol.broken)].map(lab).join(', ')+'.');
-    if(sol.skipped.length)notes.push('Non trouvées : '+[...new Set(sol.skipped)].map(lab).join(', ')+'.');
-    // Aller / retour
-    const origin=start||sol.first;
-    const cut=splitTurn(sol,origin);
-    const groups=cut===null?[sol.parts.slice()]:[sol.parts.filter(p=>p.li<cut+.5),sol.parts.filter(p=>p.li>cut+.5)];
-    const jn=cut===null?[sol.junctions]:[sol.junctions.filter(x=>x.li<=cut),sol.junctions.filter(x=>x.li>cut)];
-    if(start)groups[0].unshift({type:'gap',ref:'Départ',coords:[start,sol.first],d:hav(start,sol.first)});
-    if(cut===null){if(end)groups[0].push({type:'gap',ref:'Arrivée',coords:[sol.last,end],d:hav(sol.last,end)})}
-    else if(end){const tp=sol.junctions[cut].pos;groups[0].push({type:'gap',ref:'Destination',coords:[tp,end],d:hav(tp,end)})}
+    const G=buildGraph(r.ways);
+    const notes=[],groups=[],jn=[];
+    const lab=id=>id.replace(/^\d+\|/,'');
+    multi.forEach((ids,n)=>{
+      const sol=solveChain(G,ids,null,null);
+      if(!sol){notes.push('Parcours '+(n+1)+' : routes introuvables.');return}
+      if(sol.broken.length)notes.push('Discontinuités reconstituées (pointillés) : '+[...new Set(sol.broken)].map(lab).join(', ')+'.');
+      if(sol.skipped.length)notes.push('Non trouvées : '+[...new Set(sol.skipped)].map(lab).join(', ')+'.');
+      groups.push({parts:sol.parts,legs:sol.legs,junctions:sol.junctions});
+    });
     // Traversées d'agglomération et tronçons discontinus : calcul d'itinéraire IGN
-    const gaps=groups.flat().filter(p=>p.type==='gap'&&p.d>150);
+    const gaps=groups.flatMap(g=>g.parts).filter(p=>p.type==='gap'&&p.d>150);
     let done=0,nFail=0;
     for(let i=0;i<gaps.length;i+=4){
       setMsg('Traversées d\'agglomération : '+done+'/'+gaps.length+'…');
@@ -569,30 +569,29 @@ async function traceItineraire(){
     }
     if(itiGroup)map.removeLayer(itiGroup);
     itiGroup=L.featureGroup().addTo(map);
-    groups.forEach((parts,n)=>{
+    groups.forEach((g,n)=>{
       const st=RUN_STYLE[n%RUN_STYLE.length],grp=L.featureGroup(),full=[];
-      parts.forEach(p=>{
+      g.parts.forEach(p=>{
         const dash=p.type==='road'?null:'7 7';
         L.polyline(p.coords,{pane:'itiPane',color:'#fff',weight:5,opacity:1,dashArray:dash,interactive:false}).addTo(grp);
-        L.polyline(p.coords,{pane:'itiPane',color:st.color,weight:3,opacity:1,dashArray:dash}).bindPopup('<b>'+esc(p.ref.replace('|',' '))+'</b>').addTo(grp);
+        L.polyline(p.coords,{pane:'itiPane',color:st.color,weight:3,opacity:1,dashArray:dash}).bindPopup('<b>'+esc(lab(p.ref))+'</b>').addTo(grp);
         p.coords.forEach(x=>full.push(x));
       });
-      arrowPoints(full,6000).forEach(a=>L.marker(a.pos,{pane:'itiPane',interactive:false,icon:L.divIcon({className:'',iconSize:[16,16],iconAnchor:[8,8],html:'<div class="arw" style="transform:rotate('+(a.brg-90)+'deg)">▶</div>'})}).addTo(grp));
-      jn[n].forEach(x=>L.circleMarker(x.pos,{pane:'itiPane',radius:4,color:st.color,weight:2,fillColor:'#fff',fillOpacity:1}).bindPopup(esc(lab(x.from))+' → '+esc(lab(x.to))).addTo(grp));
+      arrowPoints(full,2500).forEach(a=>L.marker(a.pos,{pane:'itiPane',interactive:false,icon:L.divIcon({className:'',iconSize:[16,16],iconAnchor:[8,8],html:'<div class="arw" style="transform:rotate('+(a.brg-90)+'deg)">▶</div>'})}).addTo(grp));
+      g.junctions.forEach(x=>L.circleMarker(x.pos,{pane:'itiPane',radius:5,color:st.color,weight:3,fillColor:'#fff',fillOpacity:1}).bindPopup(esc(lab(x.from))+' → '+esc(lab(x.to))).addTo(grp));
       grp.addTo(itiGroup);
-      const name='Parcours'+(groups.length===2?(n===0?' aller':' retour'):'');
-      const ds=[];parts.forEach(p=>{const d=p.ref.split('|')[0];if(/^\d{2}$/.test(d)&&ds[ds.length-1]!==d)ds.push(d)});
-      if(!n&&leg)leg.insertAdjacentHTML('beforeend','<h2>Itinéraire du convoi</h2>');
+      const name='Parcours '+(n+1)+(groups.length===2?(n===0?' (aller)':' (retour)'):'');
+      if(!n&&leg)leg.insertAdjacentHTML('beforeend','<h2>Itinéraire du convoi (Morbihan)</h2>');
       const d=document.createElement('div');d.className='lg';
-      d.innerHTML='<span class="ln" style="border-color:'+st.color+'"></span><label><input type="checkbox" checked> <b>'+name+'</b><span class="sub">Départements : '+esc(ds.join(' → '))+'</span></label>';
+      d.innerHTML='<span class="ln" style="border-color:'+st.color+'"></span><label><input type="checkbox" checked> <b>'+name+'</b><span class="sub">'+esc(g.legs.map(lab).join(' → '))+'</span></label>';
       d.querySelector('input').onchange=e=>e.target.checked?grp.addTo(itiGroup):itiGroup.removeLayer(grp);
       if(leg)leg.append(d);
     });
+    if(single.length)notes.push('Tronçons isolés non tracés (le convoi ressort aussitôt du département) : '+[...new Set(single.map(r=>lab(r[0])))].join(', ')+'.');
     if(nFail)notes.push(nFail+' traversée(s) en droite : calcul indisponible.');
-    const sc=Object.entries(srcs).map(([d,s])=>d+':'+(s||'—')).join(' ');
     if(itiGroup.getLayers().length)map.fitBounds(itiGroup.getBounds(),{padding:[60,60]});
     const dur=Math.round((Date.now()-tStart)/1000);tStart=0;
-    setMsg((fileName?fileName+' — ':'')+'itinéraire tracé en '+dur+' s ('+deps.length+' départements). Sources '+sc+'. '+notes.join(' '));
+    setMsg((fileName?fileName+' — ':'')+'itinéraire du Morbihan tracé en '+dur+' s (source '+(r.src.join('+')||'—')+'). '+notes.join(' '));
   }catch(e){tStart=0;setMsg('Tracé impossible : '+e.message+'.','err',traceItineraire)}
   finally{clearInterval(tTimer);tStart=0}
 }
@@ -607,9 +606,8 @@ async function handle(file){
     setMsg('Lecture du PDF…');
     const txt=await readPdf(file);
     const entries=parseEntries(txt);
-    lastLegs=buildLegs(entries);
-    lastEnds=parseEndpoints(txt);
-    if(lastLegs.length<2){setMsg('Aucune route numérotée détectée dans le tableau « 4. Description du trajet » : ce PDF ne ressemble pas à une demande d\'avis.','err');return}
+    lastEntries=entries;
+    if(!entries.some(e=>e.dep===DEP&&e.ref)){setMsg('Aucune route du Morbihan (56) détectée dans le tableau « 4. Description du trajet » : ce PDF ne ressemble pas à une demande d\'avis du Morbihan.','err');return}
     if(itiGroup){map.removeLayer(itiGroup);itiGroup=null}
     const leg=$('legIti');if(leg)leg.innerHTML='';
     await traceItineraire();
