@@ -4,6 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Convoi exceptionnel – analyse</title>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#0b5f7a">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Convoi TE">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="icon" type="image/png" href="icon-192.png">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
 <style>
 :root{--ink:#1d2327;--mute:#5d676d;--line:#d5d9d6;--accent:#0b5f7a;--bad:#c0392b}
@@ -33,7 +40,11 @@ button{font:inherit;cursor:pointer}
 #ov{position:fixed;inset:0;z-index:1500;display:none;align-items:center;justify-content:center;background:#0b5f7acc;color:#fff;font-size:26px;font-weight:700;border:6px dashed #fff;pointer-events:none}
 body.drag #ov{display:flex}
 .rdl span{position:absolute;left:0;top:0;transform:translate(-50%,-50%);padding:0 6px;font:700 11px/16px system-ui,sans-serif;white-space:nowrap;color:#fff;background:var(--c,#868e96);border:1.5px solid #fff;border-radius:9px;box-shadow:0 1px 3px #0005;text-shadow:0 0 2px #0006}
-.arw{font-size:16px;line-height:16px;text-align:center;width:16px;height:16px;color:#fff;text-shadow:0 0 2px #000,0 0 2px #000,0 0 3px #000}
+.arw{width:24px;height:24px;filter:drop-shadow(0 0 1.5px #fff) drop-shadow(0 0 1.5px #fff)}
+.arw svg{display:block;width:24px;height:24px;overflow:visible}
+.ar{display:inline-block;width:18px;height:18px;margin-left:6px;vertical-align:middle}
+#install{display:none;min-width:62px;border:0;border-radius:10px;background:var(--accent);color:#fff;box-shadow:0 1px 6px #0004;font-weight:700;padding:0 12px}
+#install.on{display:block}
 </style>
 </head>
 <body>
@@ -45,6 +56,7 @@ body.drag #ov{display:flex}
     <span id="dropTxt">Déposer le PDF<small>ici, sur la carte, ou toucher pour choisir</small></span>
   </button>
   <button id="fond" type="button">IGN</button>
+  <button id="install" type="button">Installer</button>
 </div>
 <input type="file" id="pdf" accept="application/pdf,.pdf" hidden>
 
@@ -569,7 +581,9 @@ async function geocode(q){
 
 // ---- Tracé ----
 // Itinéraire : trait sombre fin à liseré blanc, posé sur la bande colorée du secteur
-const RUN_STYLE=[{color:'#111111'},{color:'#c2188f'}];
+const RUN_STYLE=[{color:'#111111',arrow:'#ffd60a'},{color:'#c2188f',arrow:'#00d1ff'}];   // arrow : couleur des flèches de sens
+// Flèche pleine colorée, contour sombre (lisible sur tous les fonds), pointe vers l'est avant rotation
+const arrowSvg=(c)=>'<svg viewBox="0 0 24 24"><path d="M3 3 L22 12 L3 21 L8 12 Z" fill="'+c+'" stroke="#000" stroke-width="1.8" stroke-linejoin="round"/></svg>';
 let lastEntries=null;
 // Chronomètre : le temps écoulé s'ajoute au message d'état pendant le calcul
 let tStart=0,tTimer=null,tLast=null;
@@ -637,13 +651,13 @@ async function traceItineraire(){
         L.polyline(p.coords,{pane:'itiPane',color:st.color,weight:3,opacity:1,dashArray:dash}).bindPopup('<b>'+esc(lab(p.ref))+'</b>').addTo(grp);
         p.coords.forEach(x=>full.push(x));
       });
-      arrowPoints(full,2500).forEach(a=>L.marker(a.pos,{pane:'itiPane',interactive:false,icon:L.divIcon({className:'',iconSize:[16,16],iconAnchor:[8,8],html:'<div class="arw" style="transform:rotate('+(a.brg-90)+'deg)">▶</div>'})}).addTo(grp));
+      arrowPoints(full,1500).forEach(a=>L.marker(a.pos,{pane:'itiPane',interactive:false,icon:L.divIcon({className:'',iconSize:[24,24],iconAnchor:[12,12],html:'<div class="arw" style="transform:rotate('+(a.brg-90)+'deg)">'+arrowSvg(st.arrow)+'</div>'})}).addTo(grp));
       g.junctions.forEach(x=>L.circleMarker(x.pos,{pane:'itiPane',radius:5,color:st.color,weight:3,fillColor:'#fff',fillOpacity:1}).bindPopup(esc(lab(x.from))+' → '+esc(lab(x.to))).addTo(grp));
       grp.addTo(itiGroup);
       const name='Parcours '+(n+1)+(groups.length===2?(n===0?' (aller)':' (retour)'):'');
       if(!n&&leg)leg.insertAdjacentHTML('beforeend','<h2>Itinéraire du convoi (Morbihan)</h2>');
       const d=document.createElement('div');d.className='lg';
-      d.innerHTML='<span class="ln" style="border-color:'+st.color+'"></span><label><input type="checkbox" checked> <b>'+name+'</b><span class="sub">'+esc(g.legs.map(lab).join(' → '))+'</span></label>';
+      d.innerHTML='<span class="ln" style="border-color:'+st.color+'"></span><label><input type="checkbox" checked> <b>'+name+'</b><span class="ar">'+arrowSvg(st.arrow)+'</span><span class="sub">'+esc(g.legs.map(lab).join(' → '))+'</span></label>';
       d.querySelector('input').onchange=e=>e.target.checked?grp.addTo(itiGroup):itiGroup.removeLayer(grp);
       if(leg)leg.append(d);
     });
@@ -687,6 +701,14 @@ window.addEventListener('drop',e=>{
   if(e.dataTransfer.files[0])handle(e.dataTransfer.files[0]);
 });
 loadRef();
+</script>
+<script>
+// ---- Application installable (PWA) ----
+let _dip=null;
+addEventListener('beforeinstallprompt',e=>{e.preventDefault();_dip=e;$('install').classList.add('on')});
+$('install').onclick=async()=>{if(!_dip)return;_dip.prompt();await _dip.userChoice;_dip=null;$('install').classList.remove('on')};
+addEventListener('appinstalled',()=>$('install').classList.remove('on'));
+if('serviceWorker' in navigator&&location.protocol!=='file:')navigator.serviceWorker.register('sw.js').catch(()=>{});
 </script>
 </body>
 </html>

@@ -1,0 +1,16 @@
+{
+  "name": "Convoi exceptionnel – analyse",
+  "short_name": "Convoi TE",
+  "description": "Analyse d'un PDF de convoi exceptionnel et tracé de l'itinéraire sur carte",
+  "lang": "fr",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0b5f7a",
+  "theme_color": "#0b5f7a",
+  "icons": [
+    {"src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+    {"src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+    {"src": "icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}
+  ]
+}
